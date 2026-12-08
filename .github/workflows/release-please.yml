@@ -1,13 +1,9 @@
-name: Release Please
+name: release-please
 
 on:
   push:
     branches:
       - main
-
-concurrency:
-  group: release-please-${{ github.ref }}
-  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -17,31 +13,45 @@ jobs:
   release-please:
     runs-on: ubuntu-latest
     steps:
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      # v4.4.1, pinned to a full commit SHA; never a floating tag. Kept on a
+      # single line on purpose: the pin stays greppable and visible to tooling
+      # that inspects `uses:` (actionlint, security scanners, Dependabot's
+      # actions updater). This repository has no line-length lint.
+      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
         id: release
         with:
-          # A PAT, deliberately not GITHUB_TOKEN, and this is load-bearing.
-          # Pull requests opened with GITHUB_TOKEN do not trigger any workflow, so
-          # the release PR used to appear with zero checks; with required status
-          # checks and enforce_admins that leaves it permanently unmergeable and
-          # stalls the release with no failing check to explain it. A PAT opens
-          # the PR as a user, so the checks run and the exemption in pr-check.yml
-          # applies. It also lets the repository keep "Allow GitHub Actions to
-          # create and approve pull requests" disabled.
+          # RELEASE_PLEASE_TOKEN must be a dedicated PAT, not
+          # secrets.GITHUB_TOKEN: events raised with GITHUB_TOKEN do not
+          # trigger other workflows, so a release PR created with it never
+          # runs this repo's own checks. The required checks stay pending
+          # and the auto-merge request below would wait forever. Use a
+          # classic PAT with repo scope (or a fine-grained PAT with
+          # contents and pull requests read/write), add it as the
+          # RELEASE_PLEASE_TOKEN secret, and rotate it like any credential.
           token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
-          release-type: node
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
 
-      # Merge the release pull request once its required checks pass, so cutting
-      # a release no longer needs a manual merge. The repository has auto-merge
-      # enabled. This depends on the release PR being exempt from the PR
-      # validation checks: pr-check.yml skips any branch starting with
-      # `release-please--`, which is this one. If that exemption ever breaks,
-      # auto-merge silently stops firing and releases stall without a red check.
-      - name: Enable auto-merge on the release PR
-        if: ${{ steps.release.outputs.pr }}
+      - name: Request auto-merge for the release PR
+        # The action sets the `pr` output only when it created a release
+        # PR; when there is none, this step reports `skipped`, which
+        # GitHub counts as success and never blocks a required check.
+        if: steps.release.outputs.pr != ''
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+          RELEASE_PR: ${{ steps.release.outputs.pr }}
         run: |
-          gh pr merge --auto --merge \
-            --repo "${{ github.repository }}" \
-            "${{ fromJSON(steps.release.outputs.pr).number }}"
+          pr_number="$(printf '%s' "$RELEASE_PR" \
+            | jq -er '.number' 2>/dev/null)" || {
+            echo "No release PR payload; nothing to auto-merge."
+            exit 0
+          }
+          # --squash, never --merge: configure-public-branch-protection.sh
+          # sets required_linear_history=true, which forbids merge commits,
+          # so an auto-merge with --merge would never complete on the repos
+          # this skill bootstraps. That same script also enables
+          # allow_auto_merge and allow_squash_merge on the repository.
+          # --repo is required because this job has no actions/checkout, so
+          # gh cannot infer the repository from a git remote.
+          gh pr merge --auto --squash \
+            --repo "${{ github.repository }}" "$pr_number"
